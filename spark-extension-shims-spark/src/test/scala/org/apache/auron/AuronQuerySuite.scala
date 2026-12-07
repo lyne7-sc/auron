@@ -1035,6 +1035,23 @@ class AuronQuerySuite extends AuronQueryTest with BaseAuronSQLSuite with AuronSQ
     }
   }
 
+  test("native broadcast join matches string keys padded with spaces after integer cast") {
+    withTable("padded_join_keys") {
+      sql("""
+        |CREATE TABLE padded_join_keys USING parquet AS
+        |SELECT * FROM VALUES ('101'), (' 102 ') AS t(raw_key)
+        |""".stripMargin)
+
+      val df = checkSparkAnswer("""
+        |SELECT /*+ BROADCAST(r) */ r.id
+        |FROM padded_join_keys l
+        |JOIN VALUES (101), (102) AS r(id) ON CAST(l.raw_key AS INT) = r.id
+        |""".stripMargin)
+      val plan = stripAQEPlan(df.queryExecution.executedPlan)
+      assert(plan.find(_.isInstanceOf[NativeBroadcastJoinExec]).isDefined)
+    }
+  }
+
   test("native broadcast hash join supports inner residual condition") {
     withSQLConf("spark.sql.adaptive.enabled" -> "false") {
       withTable("bhj_left", "bhj_right") {

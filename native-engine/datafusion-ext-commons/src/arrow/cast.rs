@@ -405,11 +405,9 @@ fn try_cast_string_array_to_date(array: &dyn Array) -> Result<ArrayRef> {
     Ok(Arc::new(Date32Array::from(converted_values)))
 }
 
-// this implementation is original copied from spark UTF8String.scala
-// The original implementation included trimming logic, but it was omitted here
-// since Auron’s NativeConverters will handle trimming.
+// Based on Spark's UTF8String integral parser.
 fn to_integer<T: Bounded + FromPrimitive + Integer + Signed + Copy>(input: &str) -> Option<T> {
-    let bytes = input.as_bytes();
+    let bytes = input.trim_matches(' ').as_bytes();
 
     if bytes.is_empty() {
         return None;
