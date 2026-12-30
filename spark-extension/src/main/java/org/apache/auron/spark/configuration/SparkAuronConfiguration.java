@@ -17,8 +17,12 @@
 package org.apache.auron.spark.configuration;
 
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 import org.apache.auron.configuration.AuronConfiguration;
 import org.apache.auron.configuration.ConfigOption;
@@ -194,13 +198,36 @@ public class SparkAuronConfiguration extends AuronConfiguration {
                     + "improve throughput for tables with many small files by overlapping I/O across files.")
             .withDefaultValue(1);
 
+    private static final Set<String> SUPPORTED_COMPRESSION_CODECS =
+            Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+                    "lz4",
+                    "zstd",
+                    "snappy",
+                    "org.apache.spark.io.LZ4CompressionCodec",
+                    "org.apache.spark.io.ZStdCompressionCodec",
+                    "org.apache.spark.io.SnappyCompressionCodec")));
+
+    private static boolean isSupportedCompressionCodec(String codec) {
+        if (codec == null) {
+            return false;
+        }
+        return SUPPORTED_COMPRESSION_CODECS.contains(codec)
+                || SUPPORTED_COMPRESSION_CODECS.contains(codec.toLowerCase(Locale.ROOT));
+    }
+
     public static final ConfigOption<String> SPARK_IO_COMPRESSION_CODEC = new ConfigOption<>(String.class)
             .withKey("io.compression.codec")
             .withCategory("Runtime Configuration")
             .withDescription(
-                    "Compression codec used for Spark I/O operations. Common options include lz4, snappy, gzip, and zstd. "
+                    "Compression codec used for Spark I/O operations (native shuffle and IPC). Supported options are "
+                            + "lz4, zstd, and snappy (case-insensitive, or their Spark class names "
+                            + "org.apache.spark.io.LZ4CompressionCodec, org.apache.spark.io.ZStdCompressionCodec, "
+                            + "and org.apache.spark.io.SnappyCompressionCodec). "
                             + "The choice of codec affects both compression ratio and decompression speed.")
-            .withDynamicDefaultValue(_conf -> SparkEnv.get().conf().get("spark.io.compression.codec", "lz4"));
+            .withDynamicDefaultValue(_conf -> SparkEnv.get().conf().get("spark.io.compression.codec", "lz4"))
+            .checkValue(
+                    SparkAuronConfiguration::isSupportedCompressionCodec,
+                    "Supported compression codecs are lz4, zstd, and snappy (or their Spark class names)");
 
     public static final ConfigOption<Integer> SPARK_IO_COMPRESSION_ZSTD_LEVEL = new ConfigOption<>(Integer.class)
             .withKey("io.compression.zstd.level")
@@ -232,8 +259,14 @@ public class SparkAuronConfiguration extends AuronConfiguration {
             .withCategory("Runtime Configuration")
             .withDescription(
                     "Compression codec used for Spark spill operations when data is written to disk due to memory pressure. "
-                            + "Common options include lz4, snappy, and gzip. The choice affects both spill performance and disk space usage.")
-            .withDefaultValue("lz4");
+                            + "Supported options are lz4, zstd, and snappy (case-insensitive, or their Spark class names "
+                            + "org.apache.spark.io.LZ4CompressionCodec, org.apache.spark.io.ZStdCompressionCodec, "
+                            + "and org.apache.spark.io.SnappyCompressionCodec). "
+                            + "The choice affects both spill performance and disk space usage.")
+            .withDefaultValue("lz4")
+            .checkValue(
+                    SparkAuronConfiguration::isSupportedCompressionCodec,
+                    "Supported compression codecs are lz4, zstd, and snappy (or their Spark class names)");
 
     public static final ConfigOption<Double> RSS_SPILL_MEMORY_FRACTION = new ConfigOption<>(Double.class)
             .withKey("auron.rss.spill.memoryFraction")

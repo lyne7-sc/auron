@@ -1336,6 +1336,7 @@ dependencies = [
  "paste",
  "rand 0.10.3",
  "smallvec 2.0.0-beta.2",
+ "snap",
  "tokio",
  "unchecked-index",
  "zstd 0.13.3",

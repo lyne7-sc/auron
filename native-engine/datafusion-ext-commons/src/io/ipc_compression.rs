@@ -36,24 +36,61 @@ use crate::{
 /// Block-level compressor used by [`IpcCompressionWriter`]. Unlike
 /// [`IoCompressionWriter`] (which is used for whole-stream compression, e.g.
 /// spilling), this type is specifically designed so that the underlying
-/// codec context (lz4's compression hash table / zstd's `CCtx`) can be
-/// reused across consecutive blocks instead of being recreated from scratch
-/// every time a block is finished.
+/// codec context (lz4's compression hash table / zstd's `CCtx` / snappy's
+/// internal encoder and buffers) can be reused across consecutive blocks
+/// instead of being recreated from scratch every time a block is finished.
+const SNAPPY_STREAM_IDENTIFIER: &[u8] = b"\xff\x06\x00\x00sNaPpY";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompressionCodec {
+    Lz4,
+    Zstd,
+    Snappy,
+}
+
+impl CompressionCodec {
+    fn parse(codec: &str) -> Result<Self> {
+        match codec {
+            "org.apache.spark.io.LZ4CompressionCodec" => Ok(Self::Lz4),
+            "org.apache.spark.io.ZStdCompressionCodec" => Ok(Self::Zstd),
+            "org.apache.spark.io.SnappyCompressionCodec" => Ok(Self::Snappy),
+            other => match other.to_ascii_lowercase().as_str() {
+                "lz4" => Ok(Self::Lz4),
+                "zstd" => Ok(Self::Zstd),
+                "snappy" => Ok(Self::Snappy),
+                _ => df_execution_err!(
+                    "unsupported codec: '{}'. Supported codecs are: lz4, zstd, snappy \
+                     (or their Spark class names org.apache.spark.io.LZ4CompressionCodec, \
+                     org.apache.spark.io.ZStdCompressionCodec, \
+                     org.apache.spark.io.SnappyCompressionCodec)",
+                    codec
+                ),
+            },
+        }
+    }
+}
+
 enum BlockCompressor {
     LZ4(lz4_flex::frame::FrameEncoder<VecBufferWrite>),
     // wrapped in Option so finish_current_buf() can take the inner zio::Writer
     // out, reinit the underlying raw::Encoder (CCtx), and put a freshly
     // constructed zio::Writer (pointing at the next block's buffer) back in.
     ZSTD(Option<zio::Writer<VecBufferWrite, raw::Encoder<'static>>>),
+    // Reuses snap's internal Encoder and src/dst buffers across consecutive
+    // blocks. Because `snap::write::FrameEncoder::flush()` does not reset its
+    // internal `wrote_stream_ident` flag, `finish_current_buf()` prepends
+    // `SNAPPY_STREAM_IDENTIFIER` to each subsequent block buffer so every
+    // length-prefixed block remains a self-contained Snappy framed stream.
+    SNAPPY(Box<snap::write::FrameEncoder<VecBufferWrite>>),
 }
 
 impl BlockCompressor {
-    fn new(shared_buf: &mut VecBuffer) -> Result<Self> {
-        match io_compression_codec() {
-            "lz4" => Ok(Self::LZ4(lz4_flex::frame::FrameEncoder::new(
+    fn new(codec: CompressionCodec, shared_buf: &mut VecBuffer) -> Result<Self> {
+        match codec {
+            CompressionCodec::Lz4 => Ok(Self::LZ4(lz4_flex::frame::FrameEncoder::new(
                 shared_buf.writer(),
             ))),
-            "zstd" => {
+            CompressionCodec::Zstd => {
                 let level = conf::SPARK_IO_COMPRESSION_ZSTD_LEVEL.value().unwrap_or(1);
                 let raw_encoder = raw::Encoder::new(level)?;
                 Ok(Self::ZSTD(Some(zio::Writer::new(
@@ -61,7 +98,9 @@ impl BlockCompressor {
                     raw_encoder,
                 ))))
             }
-            other => df_execution_err!("unsupported codec: {}", other),
+            CompressionCodec::Snappy => Ok(Self::SNAPPY(Box::new(snap::write::FrameEncoder::new(
+                shared_buf.writer(),
+            )))),
         }
     }
 }
@@ -71,6 +110,7 @@ impl Write for BlockCompressor {
         match self {
             BlockCompressor::LZ4(w) => w.write(buf),
             BlockCompressor::ZSTD(w) => w.as_mut().expect("zstd block writer missing").write(buf),
+            BlockCompressor::SNAPPY(w) => w.write(buf),
         }
     }
 
@@ -78,31 +118,40 @@ impl Write for BlockCompressor {
         match self {
             BlockCompressor::LZ4(w) => w.flush(),
             BlockCompressor::ZSTD(w) => w.as_mut().expect("zstd block writer missing").flush(),
+            BlockCompressor::SNAPPY(w) => w.flush(),
         }
     }
 }
 
 pub struct IpcCompressionWriter<W: Write> {
     output: W,
-    shared_buf: VecBuffer,
+    // `block_writer` holds a raw pointer into `shared_buf` and its Drop impl
+    // (e.g. lz4/snappy FrameEncoder) may flush into `shared_buf`, so it MUST
+    // be declared before `shared_buf` to guarantee it is dropped first.
     block_writer: BlockCompressor,
+    shared_buf: VecBuffer,
     block_empty: bool,
 }
 unsafe impl<W: Write> Send for IpcCompressionWriter<W> {}
 
 impl<W: Write> IpcCompressionWriter<W> {
     pub fn new(output: W) -> Self {
+        Self::try_new_with_codec(io_compression_codec(), output)
+            .expect("error creating compression encoder")
+    }
+
+    pub fn try_new_with_codec(codec: &str, output: W) -> Result<Self> {
+        let codec = CompressionCodec::parse(codec)?;
         let mut shared_buf = VecBuffer::default();
         shared_buf.inner_mut().extend_from_slice(&[0u8; 4]);
 
-        let block_writer =
-            BlockCompressor::new(&mut shared_buf).expect("error creating compression encoder");
-        Self {
+        let block_writer = BlockCompressor::new(codec, &mut shared_buf)?;
+        Ok(Self {
             output,
-            shared_buf,
             block_writer,
+            shared_buf,
             block_empty: true,
-        }
+        })
     }
 
     pub fn set_output(&mut self, output: W) {
@@ -150,6 +199,7 @@ impl<W: Write> IpcCompressionWriter<W> {
         if !self.block_empty {
             // finish current block, reusing the underlying codec context where possible
             let mut pending_zstd_encoder = None;
+            let mut prepend_snappy_stream_ident = false;
             match &mut self.block_writer {
                 BlockCompressor::LZ4(w) => {
                     // try_finish() only closes the current lz4 frame, it does not consume
@@ -167,6 +217,12 @@ impl<W: Write> IpcCompressionWriter<W> {
                     raw_encoder.reinit()?;
                     pending_zstd_encoder = Some(raw_encoder);
                 }
+                BlockCompressor::SNAPPY(w) => {
+                    // flush() compresses and emits all buffered bytes while keeping
+                    // the internal encoder and buffers allocated for subsequent blocks.
+                    w.flush()?;
+                    prepend_snappy_stream_ident = true;
+                }
             }
 
             // write
@@ -179,6 +235,14 @@ impl<W: Write> IpcCompressionWriter<W> {
             // open next buf
             self.shared_buf.inner_mut().clear();
             self.shared_buf.inner_mut().extend_from_slice(&[0u8; 4]);
+            if prepend_snappy_stream_ident && block_len > 0 {
+                // `snap::write::FrameEncoder` only emits the stream identifier once,
+                // so prepend it before the next block's chunks to keep every block
+                // an independently decodable Snappy framed stream.
+                self.shared_buf
+                    .inner_mut()
+                    .extend_from_slice(SNAPPY_STREAM_IDENTIFIER);
+            }
 
             // lz4's FrameEncoder keeps writing to the same (now-cleared) shared buffer and
             // will automatically start a new frame on next write(); zstd needs a fresh
@@ -206,19 +270,21 @@ impl<W: Write> IpcCompressionWriter<W> {
 /// [`BlockCompressor`] on the write side: unlike [`IoCompressionReader`]
 /// (used for whole-stream decompression, e.g. spilling), this type is
 /// designed so that the underlying codec context (lz4's decode buffers /
-/// zstd's `DCtx`) can be reused across consecutive blocks instead of being
-/// recreated from scratch every time a block is finished.
+/// zstd's `DCtx` / snappy's decoder and buffers) can be reused across
+/// consecutive blocks instead of being recreated from scratch every time
+/// a block is finished.
 enum BlockDecompressor<R: Read> {
     LZ4(lz4_flex::frame::FrameDecoder<Take<R>>),
     ZSTD(ZstdBlockReader<R>),
+    SNAPPY(snap::read::FrameDecoder<Take<R>>),
 }
 
 impl<R: Read> BlockDecompressor<R> {
-    fn new(take: Take<R>) -> Result<Self> {
-        match io_compression_codec() {
-            "lz4" => Ok(Self::LZ4(lz4_flex::frame::FrameDecoder::new(take))),
-            "zstd" => Ok(Self::ZSTD(ZstdBlockReader::new(take)?)),
-            other => df_execution_err!("unsupported codec: {}", other),
+    fn new(codec: CompressionCodec, take: Take<R>) -> Result<Self> {
+        match codec {
+            CompressionCodec::Lz4 => Ok(Self::LZ4(lz4_flex::frame::FrameDecoder::new(take))),
+            CompressionCodec::Zstd => Ok(Self::ZSTD(ZstdBlockReader::new(take)?)),
+            CompressionCodec::Snappy => Ok(Self::SNAPPY(snap::read::FrameDecoder::new(take))),
         }
     }
 
@@ -233,6 +299,10 @@ impl<R: Read> BlockDecompressor<R> {
             // needs to be reset here.
             Self::LZ4(d) => d.get_mut().set_limit(block_len),
             Self::ZSTD(d) => d.next_block(block_len),
+            // snap's FrameDecoder has no sticky EOF flag and skips repeated stream
+            // identifiers on chunk boundaries, reusing its internal decoder and
+            // buffers across blocks once the `Take` limit is reset.
+            Self::SNAPPY(d) => d.get_mut().set_limit(block_len),
         }
     }
 
@@ -243,6 +313,7 @@ impl<R: Read> BlockDecompressor<R> {
         match self {
             Self::LZ4(d) => d.get_mut().get_mut(),
             Self::ZSTD(d) => d.inner_reader_mut(),
+            Self::SNAPPY(d) => d.get_mut().get_mut(),
         }
     }
 }
@@ -252,6 +323,7 @@ impl<R: Read> Read for BlockDecompressor<R> {
         match self {
             Self::LZ4(d) => d.read(buf),
             Self::ZSTD(d) => d.read(buf),
+            Self::SNAPPY(d) => d.read(buf),
         }
     }
 }
@@ -350,6 +422,7 @@ impl<R: Read> Read for ZstdBlockReader<R> {
 
 pub struct IpcCompressionReader<R: Read + 'static> {
     input: InputState<R>,
+    codec: Option<CompressionCodec>,
 }
 unsafe impl<R: Read> Send for IpcCompressionReader<R> {}
 
@@ -366,7 +439,16 @@ impl<R: Read> IpcCompressionReader<R> {
     pub fn new(input: R) -> Self {
         Self {
             input: InputState::BlockStart(input),
+            codec: None,
         }
+    }
+
+    pub fn try_new_with_codec(codec: &str, input: R) -> Result<Self> {
+        let codec = CompressionCodec::parse(codec)?;
+        Ok(Self {
+            input: InputState::BlockStart(input),
+            codec: Some(codec),
+        })
     }
 
     pub fn read_batch(&mut self, schema: &SchemaRef) -> Result<Option<(usize, Vec<ArrayRef>)>> {
@@ -386,8 +468,13 @@ impl<R: Read> IpcCompressionReader<R> {
                             }
                         };
                         let taken = input.take(block_len as u64);
+                        let codec = match self.0.codec {
+                            Some(codec) => codec,
+                            None => CompressionCodec::parse(io_compression_codec())?,
+                        };
 
-                        self.0.input = InputState::BlockContent(BlockDecompressor::new(taken)?);
+                        self.0.input =
+                            InputState::BlockContent(BlockDecompressor::new(codec, taken)?);
                         self.read(buf)
                     }
                     InputState::BlockContent(mut decompressor) => match decompressor.read(buf) {
@@ -435,6 +522,7 @@ impl<R: Read> IpcCompressionReader<R> {
 pub enum IoCompressionWriter<W: Write> {
     LZ4(lz4_flex::frame::FrameEncoder<W>),
     ZSTD(zstd::Encoder<'static, W>),
+    SNAPPY(Box<snap::write::FrameEncoder<W>>),
 }
 
 impl<W: Write> IoCompressionWriter<W> {
@@ -443,13 +531,15 @@ impl<W: Write> IoCompressionWriter<W> {
     }
 
     pub fn try_new(codec: &str, inner: W) -> Result<Self> {
-        match codec {
-            "lz4" => Ok(Self::LZ4(lz4_flex::frame::FrameEncoder::new(inner))),
-            "zstd" => Ok(Self::ZSTD(zstd::Encoder::new(
+        match CompressionCodec::parse(codec)? {
+            CompressionCodec::Lz4 => Ok(Self::LZ4(lz4_flex::frame::FrameEncoder::new(inner))),
+            CompressionCodec::Zstd => Ok(Self::ZSTD(zstd::Encoder::new(
                 inner,
                 conf::SPARK_IO_COMPRESSION_ZSTD_LEVEL.value().unwrap_or(1),
             )?)),
-            _ => df_execution_err!("unsupported codec: {}", codec),
+            CompressionCodec::Snappy => Ok(Self::SNAPPY(Box::new(snap::write::FrameEncoder::new(
+                inner,
+            )))),
         }
     }
 
@@ -466,6 +556,9 @@ impl<W: Write> IoCompressionWriter<W> {
             IoCompressionWriter::ZSTD(w) => {
                 w.do_finish()?;
             }
+            IoCompressionWriter::SNAPPY(w) => {
+                w.flush()?;
+            }
         }
         Ok(())
     }
@@ -476,6 +569,7 @@ impl<W: Write> Write for IoCompressionWriter<W> {
         match self {
             IoCompressionWriter::LZ4(w) => w.write(buf),
             IoCompressionWriter::ZSTD(w) => w.write(buf),
+            IoCompressionWriter::SNAPPY(w) => w.write(buf),
         }
     }
 
@@ -483,6 +577,7 @@ impl<W: Write> Write for IoCompressionWriter<W> {
         match self {
             IoCompressionWriter::LZ4(w) => w.flush(),
             IoCompressionWriter::ZSTD(w) => w.flush(),
+            IoCompressionWriter::SNAPPY(w) => w.flush(),
         }
     }
 }
@@ -490,6 +585,7 @@ impl<W: Write> Write for IoCompressionWriter<W> {
 pub enum IoCompressionReader<R: Read> {
     LZ4(lz4_flex::frame::FrameDecoder<R>),
     ZSTD(zstd::Decoder<'static, BufReader<R>>),
+    SNAPPY(snap::read::FrameDecoder<R>),
 }
 
 impl<R: Read> IoCompressionReader<R> {
@@ -498,10 +594,10 @@ impl<R: Read> IoCompressionReader<R> {
     }
 
     pub fn try_new(codec: &str, inner: R) -> Result<Self> {
-        match codec {
-            "lz4" => Ok(Self::LZ4(lz4_flex::frame::FrameDecoder::new(inner))),
-            "zstd" => Ok(Self::ZSTD(zstd::Decoder::new(inner)?)),
-            _ => df_execution_err!("unsupported codec: {}", codec),
+        match CompressionCodec::parse(codec)? {
+            CompressionCodec::Lz4 => Ok(Self::LZ4(lz4_flex::frame::FrameDecoder::new(inner))),
+            CompressionCodec::Zstd => Ok(Self::ZSTD(zstd::Decoder::new(inner)?)),
+            CompressionCodec::Snappy => Ok(Self::SNAPPY(snap::read::FrameDecoder::new(inner))),
         }
     }
 
@@ -509,6 +605,7 @@ impl<R: Read> IoCompressionReader<R> {
         match self {
             Self::LZ4(r) => Ok(r.into_inner()),
             Self::ZSTD(r) => Ok(r.finish().into_inner()),
+            Self::SNAPPY(r) => Ok(r.into_inner()),
         }
     }
 }
@@ -518,6 +615,7 @@ impl<R: Read> Read for IoCompressionReader<R> {
         match self {
             Self::LZ4(r) => r.read(buf),
             Self::ZSTD(r) => r.read(buf),
+            Self::SNAPPY(r) => r.read(buf),
         }
     }
 }
@@ -714,6 +812,114 @@ mod tests {
                 block_reader.next_block(next_len as u64);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_compression_codec_parse() -> Result<(), Box<dyn Error>> {
+        for (input, expected) in [
+            ("lz4", CompressionCodec::Lz4),
+            ("LZ4", CompressionCodec::Lz4),
+            (
+                "org.apache.spark.io.LZ4CompressionCodec",
+                CompressionCodec::Lz4,
+            ),
+            ("zstd", CompressionCodec::Zstd),
+            ("ZStd", CompressionCodec::Zstd),
+            (
+                "org.apache.spark.io.ZStdCompressionCodec",
+                CompressionCodec::Zstd,
+            ),
+            ("snappy", CompressionCodec::Snappy),
+            ("SNAPPY", CompressionCodec::Snappy),
+            (
+                "org.apache.spark.io.SnappyCompressionCodec",
+                CompressionCodec::Snappy,
+            ),
+        ] {
+            assert_eq!(CompressionCodec::parse(input)?, expected, "input={input}");
+        }
+
+        for invalid in [
+            "",
+            " lz4 ",
+            "gzip",
+            "lzf",
+            "org.apache.spark.io.lz4compressioncodec",
+        ] {
+            assert!(CompressionCodec::parse(invalid).is_err(), "input={invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_ipc_compression_codecs() -> Result<(), Box<dyn Error>> {
+        let schema = Arc::new(Schema::new(vec![Field::new("", DataType::Utf8, false)]));
+        let large_str = "snappy-block-payload-".repeat(4000);
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec![Some("row0-a"), Some("row0-b")])),
+            Arc::new(StringArray::from(vec![
+                Some(large_str.as_str()),
+                Some("row1-b"),
+            ])),
+            Arc::new(StringArray::from(vec![Some("row2-a"), Some("row2-b")])),
+        ];
+
+        for codec in ["lz4", "zstd", "snappy"] {
+            let mut buf = vec![];
+            let mut writer = IpcCompressionWriter::try_new_with_codec(codec, &mut buf)?;
+            for array in &arrays {
+                writer.write_batch(2, std::slice::from_ref(array))?;
+                writer.finish_current_buf()?;
+            }
+
+            // Multi-block sequential read (reusing decoder) and concatenated stream read.
+            let mut concat = buf.clone();
+            concat.extend_from_slice(&buf);
+            let mut reader = IpcCompressionReader::try_new_with_codec(codec, Cursor::new(concat))?;
+            for array in arrays.iter().chain(arrays.iter()) {
+                let (num_rows, read_arrays) = reader.read_batch(&schema)?.expect("non-empty batch");
+                assert_eq!(num_rows, 2);
+                assert_eq!(&read_arrays, std::slice::from_ref(array));
+            }
+            assert!(reader.read_batch(&schema)?.is_none());
+
+            // Non-first block must also be independently decodable.
+            let first_len = u32::from_le_bytes(buf[0..4].try_into()?) as usize;
+            let mut second_reader = IpcCompressionReader::try_new_with_codec(
+                codec,
+                Cursor::new(buf[4 + first_len..].to_vec()),
+            )?;
+            let (_, read_arrays) = second_reader.read_batch(&schema)?.expect("second block");
+            assert_eq!(&read_arrays, std::slice::from_ref(&arrays[1]));
+
+            // Dropping an unflushed writer must be safe.
+            let mut dropped_buf = vec![];
+            let mut dropped_writer =
+                IpcCompressionWriter::try_new_with_codec(codec, &mut dropped_buf)?;
+            dropped_writer.write_batch(2, std::slice::from_ref(&arrays[0]))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_io_compression_codecs() -> Result<(), Box<dyn Error>> {
+        let large_payload = b"apache auron spill compression payload ".repeat(4000);
+        for codec in ["lz4", "zstd", "snappy"] {
+            for payload in [&b""[..], large_payload.as_slice()] {
+                let mut compressed = vec![];
+                let mut writer = IoCompressionWriter::try_new(codec, &mut compressed)?;
+                writer.write_all(payload)?;
+                writer.finish()?;
+
+                let mut reader = IoCompressionReader::try_new(codec, Cursor::new(compressed))?;
+                let mut decompressed = vec![];
+                reader.read_to_end(&mut decompressed)?;
+                assert_eq!(decompressed, payload, "codec={codec}");
+                let _ = reader.finish_into_inner()?;
+            }
+        }
+        assert!(IoCompressionWriter::try_new("gzip", Vec::<u8>::new()).is_err());
         Ok(())
     }
 }
